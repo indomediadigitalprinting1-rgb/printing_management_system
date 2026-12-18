@@ -1,0 +1,1195 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny catch-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Core Primitives (No DB reads first for Denial-of-Wallet)
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function strLen(val, min, max) {
+      return val is string && val.size() >= min && val.size() <= max;
+    }
+
+    function optStr(val, max) {
+      return val is string && val.size() <= max;
+    }
+
+    function isNonNegNum(val) {
+      return val is number && val >= 0;
+    }
+
+    function isTenant(data) {
+      return data.tenantId == 'sgk-main';
+    }
+
+    function hasValidBaseCreate(data) {
+      return isTenant(data)
+        && data.isDemoData is bool
+        && data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function hasValidBaseUpdate(data, prev) {
+      return isTenant(data)
+        && data.tenantId == prev.tenantId
+        && data.isDemoData is bool
+        && data.isDemoData == prev.isDemoData
+        && data.createdBy == prev.createdBy
+        && data.createdAt == prev.createdAt
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128
+        && data.updatedAt == request.time;
+    }
+
+    function isValidRole(role) {
+      return role in ['Owner', 'Admin', 'Kasir', 'Desainer', 'Operator Produksi', 'Finance', 'Gudang', 'Marketing'];
+    }
+
+    function isValidPaymentMethod(m) {
+      return m in ['Tunai', 'Transfer Bank', 'QRIS', 'E-Wallet'];
+    }
+
+    function isValidProductionStatus(s) {
+      return s in [
+        'Order Baru',
+        'Antrian Desain',
+        'Proses Desain',
+        'Menunggu Persetujuan Desain',
+        'Revisi Desain',
+        'Siap Cetak',
+        'Antrian Cetak',
+        'Sedang Cetak',
+        'Proses Finishing',
+        'Quality Control',
+        'Siap Diambil',
+        'Selesai',
+        'Dibatalkan'
+      ];
+    }
+
+    // ---------------------------------------------------------
+    // Identity & RBAC (Strictly verified; no custom claims)
+    // ---------------------------------------------------------
+    function isBootstrappedOwner() {
+      return isSignedIn()
+        && request.auth.token.email == 'garasikosong2205@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveStaff() {
+      return isSignedIn()
+        && userDocExists()
+        && currentUserDoc().isActive == true
+        && currentUserDoc().tenantId == 'sgk-main'
+        && (
+          request.auth.token.email_verified == true
+          || (
+            currentUserDoc().authProvider == 'username_password'
+            && currentUserDoc().createdByOwner == true
+            && request.auth.token.email == currentUserDoc().authEmail
+          )
+        );
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (isActiveStaff() && currentUserDoc().role == 'Owner');
+    }
+
+    function hasRole(allowedRoles) {
+      return isOwner() || (isActiveStaff() && currentUserDoc().role in allowedRoles);
+    }
+
+    function canDeleteDemo(prev) {
+      return isOwner() && prev.isDemoData == true;
+    }
+
+    // ---------------------------------------------------------
+    // Entity Validation Blueprints (called on BOTH create & update)
+    // ---------------------------------------------------------
+    function isValidBusinessSettings(data) {
+      return isTenant(data)
+        && data.id is string && data.id == 'main'
+        && strLen(data.businessName, 1, 120)
+        && optStr(data.businessField, 240)
+        && optStr(data.address, 400)
+        && optStr(data.city, 80)
+        && optStr(data.branchLabel, 80)
+        && optStr(data.email, 120)
+        && optStr(data.whatsapp, 32)
+        && optStr(data.logoUrl, 200000)
+        && (data.logoUrl == '' || data.logoUrl.matches('^https://.*') || data.logoUrl.matches('^data:image/(png|jpeg|webp);base64,.*'))
+        && optStr(data.invoiceFooter, 400)
+        && strLen(data.invoicePrefix, 1, 16)
+        && strLen(data.spkPrefix, 1, 16)
+        && data.defaultTaxRate is number && data.defaultTaxRate >= 0 && data.defaultTaxRate <= 100
+        && data.allowNegativeStock is bool
+        && optStr(data.receiptPrinterName, 100)
+        && optStr(data.spkPrinterName, 100)
+        && data.receiptPaperSize in ['58mm', '80mm', 'A5', 'A4']
+        && data.spkPaperSize in ['A5', 'A4']
+        && data.receiptFormat in ['thermal', 'standard']
+        && data.spkFormat in ['compact', 'detailed']
+        && data.autoPrintReceipt is bool
+        && data.autoPrintSpk is bool
+        && data.isDemoData is bool;
+    }
+
+    function isValidUserProfile(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.uid == data.id
+        && strLen(data.username, 3, 32)
+        && data.username.matches('^[a-z0-9_.-]+$')
+        && strLen(data.fullName, 1, 120)
+        && isValidRole(data.role)
+        && strLen(data.authEmail, 3, 160)
+        && data.authProvider in ['google', 'username_password']
+        && optStr(data.recoveryEmail, 160)
+        && optStr(data.phone, 32)
+        && data.isActive is bool
+        && data.mustChangePassword is bool
+        && data.createdByOwner is bool
+        && optStr(data.lastLoginAt, 64)
+        && data.isDemoData is bool;
+    }
+
+    function isValidStaffDirectory(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && strLen(data.username, 3, 32)
+        && strLen(data.fullName, 1, 120)
+        && isValidRole(data.role)
+        && data.isActive is bool
+        && data.isDemoData is bool;
+    }
+
+    function isValidRoleDoc(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidRole(data.name)
+        && optStr(data.description, 300)
+        && data.isSystem is bool
+        && data.isDemoData is bool;
+    }
+
+    function isValidPermissionDoc(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidRole(data.role)
+        && data.matrix is map
+        && data.isDemoData is bool;
+    }
+
+    function isValidCustomer(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.code, 1, 32)
+        && strLen(data.name, 1, 120)
+        && optStr(data.company, 120)
+        && optStr(data.contactPerson, 120)
+        && optStr(data.whatsapp, 32)
+        && optStr(data.address, 400)
+        && data.category in ['Reguler', 'Member / Reseller', 'Instansi / Perusahaan', 'VIP']
+        && data.isMember is bool
+        && data.specialDiscountPercent is number && data.specialDiscountPercent >= 0 && data.specialDiscountPercent <= 100
+        && optStr(data.notes, 500)
+        && isNonNegNum(data.totalTransactions)
+        && isNonNegNum(data.orderCount)
+        && isNonNegNum(data.totalPaid)
+        && isNonNegNum(data.remainingDebt)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidProductCategory(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.name, 1, 80)
+        && data.group in ['DESAIN GRAFIS', 'DIGITAL PRINTING', 'ADVERTISING']
+        && optStr(data.description, 240)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidProduct(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.code, 1, 32)
+        && strLen(data.name, 1, 140)
+        && optStr(data.categoryId, 128)
+        && strLen(data.categoryName, 1, 80)
+        && data.group in ['DESAIN GRAFIS', 'DIGITAL PRINTING', 'ADVERTISING']
+        && optStr(data.defaultMaterialId, 128)
+        && optStr(data.defaultMaterialName, 120)
+        && data.pricingUnit in ['m2', 'm_panjang', 'lembar', 'rim', 'pack', 'buah', 'set', 'jam', 'paket', 'custom']
+        && data.requiresDimensions is bool
+        && isNonNegNum(data.basePrice)
+        && isNonNegNum(data.resellerPrice)
+        && optStr(data.defaultFinishing, 120)
+        && isNonNegNum(data.defaultFinishingCost)
+        && isNonNegNum(data.defaultDesignCost)
+        && isNonNegNum(data.defaultInstallCost)
+        && optStr(data.description, 400)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidMaterialCategory(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.name, 1, 80)
+        && optStr(data.description, 240)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidSupplier(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.code, 1, 32)
+        && strLen(data.name, 1, 140)
+        && optStr(data.contactPerson, 100)
+        && optStr(data.phone, 32)
+        && optStr(data.address, 300)
+        && optStr(data.notes, 400)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidMaterial(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.code, 1, 40)
+        && strLen(data.barcode, 1, 64)
+        && strLen(data.name, 1, 140)
+        && strLen(data.category, 1, 80)
+        && optStr(data.brand, 80)
+        && optStr(data.specification, 200)
+        && strLen(data.unit, 1, 32)
+        && optStr(data.conversionUnit, 32)
+        && data.conversionFactor is number && data.conversionFactor > 0
+        && data.stockQty is number
+        && isNonNegNum(data.minStock)
+        && isNonNegNum(data.purchasePrice)
+        && isNonNegNum(data.avgPrice)
+        && isNonNegNum(data.sellPrice)
+        && optStr(data.supplierId, 128)
+        && optStr(data.supplierName, 140)
+        && optStr(data.storageLocation, 80)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidMachine(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.name, 1, 120)
+        && strLen(data.type, 1, 80)
+        && optStr(data.maxPrintSize, 64)
+        && optStr(data.capacityPerHour, 64)
+        && optStr(data.operatorUid, 128)
+        && optStr(data.operatorName, 120)
+        && data.status in ['Online', 'Offline', 'Maintenance']
+        && isNonNegNum(data.operationalCostPerUnit)
+        && optStr(data.lastMaintenanceDate, 64)
+        && optStr(data.maintenanceNotes, 400)
+        && data.maintenanceHistory is list && data.maintenanceHistory.size() <= 100
+        && (data.maintenanceHistory.size() == 0 || data.maintenanceHistory[0] is map)
+        && data.isDemoData is bool;
+    }
+
+    function isValidOrder(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.orderNumber, 1, 40)
+        && isValidId(data.invoiceId)
+        && strLen(data.invoiceNumber, 1, 40)
+        && isValidId(data.customerId)
+        && strLen(data.customerName, 1, 120)
+        && optStr(data.customerCompany, 120)
+        && optStr(data.customerWhatsapp, 32)
+        && optStr(data.orderedByName, 120)
+        && optStr(data.orderNotes, 500)
+        && isNonNegNum(data.subtotal)
+        && data.discountType in ['percent', 'nominal']
+        && isNonNegNum(data.discountValue)
+        && isNonNegNum(data.discountAmount)
+        && data.includeTax is bool
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100
+        && isNonNegNum(data.taxAmount)
+        && isNonNegNum(data.grandTotal)
+        && isNonNegNum(data.paidAmount)
+        && data.paidAmount <= data.grandTotal
+        && isNonNegNum(data.remainingDebt)
+        && isNonNegNum(data.changeAmount)
+        && data.paymentStatus in ['Belum Bayar', 'DP / Sebagian', 'Lunas', 'Dibatalkan']
+        && data.itemCount is number && data.itemCount >= 1
+        && isNonNegNum(data.totalAreaM2)
+        && optStr(data.summaryText, 300)
+        && optStr(data.sizeQtySummary, 160)
+        && optStr(data.deadline, 64)
+        && data.priority in ['Rendah', 'Normal', 'Tinggi', 'Urgent']
+        && data.status in ['Aktif', 'Selesai', 'Dibatalkan']
+        && optStr(data.cashierName, 120)
+        && data.isDemoData is bool;
+    }
+
+    function isValidOrderItem(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.orderId)
+        && isValidId(data.invoiceId)
+        && optStr(data.productId, 128)
+        && strLen(data.productName, 1, 140)
+        && optStr(data.categoryName, 80)
+        && data.group in ['DESAIN GRAFIS', 'DIGITAL PRINTING', 'ADVERTISING']
+        && optStr(data.materialId, 128)
+        && optStr(data.materialName, 120)
+        && data.pricingUnit in ['m2', 'm_panjang', 'lembar', 'rim', 'pack', 'buah', 'set', 'jam', 'paket', 'custom']
+        && data.dimensionUnit in ['m', 'cm', 'mm']
+        && isNonNegNum(data.length)
+        && isNonNegNum(data.width)
+        && data.quantity is number && data.quantity > 0
+        && isNonNegNum(data.areaPerUnitM2)
+        && isNonNegNum(data.totalAreaM2)
+        && optStr(data.finishing, 120)
+        && isNonNegNum(data.unitPrice)
+        && isNonNegNum(data.materialPrice)
+        && isNonNegNum(data.finishingCost)
+        && data.finishingPerUnit is bool
+        && isNonNegNum(data.designCost)
+        && isNonNegNum(data.installCost)
+        && isNonNegNum(data.subtotal)
+        && optStr(data.notes, 400)
+        && data.isDemoData is bool;
+    }
+
+    function isValidInvoice(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.invoiceNumber, 1, 40)
+        && isValidId(data.orderId)
+        && isValidId(data.customerId)
+        && strLen(data.customerName, 1, 120)
+        && optStr(data.customerWhatsapp, 32)
+        && strLen(data.issueDate, 1, 64)
+        && optStr(data.dueDate, 64)
+        && isNonNegNum(data.subtotal)
+        && isNonNegNum(data.discountAmount)
+        && isNonNegNum(data.taxAmount)
+        && isNonNegNum(data.grandTotal)
+        && isNonNegNum(data.paidAmount)
+        && data.paidAmount <= data.grandTotal
+        && isNonNegNum(data.remainingDebt)
+        && data.paymentStatus in ['Belum Bayar', 'DP / Sebagian', 'Lunas', 'Dibatalkan']
+        && data.paymentStatusMode in ['LUNAS', 'DP', 'TEMPO']
+        && data.status in ['Aktif', 'Dibatalkan']
+        && optStr(data.notes, 500)
+        && data.isDemoData is bool;
+    }
+
+    function isValidPayment(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.paymentNumber, 1, 40)
+        && isValidId(data.invoiceId)
+        && strLen(data.invoiceNumber, 1, 40)
+        && isValidId(data.orderId)
+        && isValidId(data.customerId)
+        && strLen(data.customerName, 1, 120)
+        && data.amountTendered is number && data.amountTendered > 0
+        && data.amountApplied is number && data.amountApplied > 0
+        && isNonNegNum(data.changeAmount)
+        && isValidPaymentMethod(data.method)
+        && data.paymentType in ['Pelunasan Langsung', 'DP', 'Panjar', 'Pembayaran Sebagian', 'Pelunasan']
+        && strLen(data.paymentDate, 1, 64)
+        && optStr(data.referenceNote, 300)
+        && strLen(data.receivedByName, 1, 120)
+        && strLen(data.idempotencyKey, 1, 128)
+        && data.isDemoData is bool;
+    }
+
+    function isValidProductionJob(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.spkNumber, 1, 40)
+        && isValidId(data.orderId)
+        && optStr(data.orderItemId, 128)
+        && optStr(data.invoiceId, 128)
+        && optStr(data.invoiceNumber, 40)
+        && isValidId(data.customerId)
+        && strLen(data.customerName, 1, 120)
+        && optStr(data.customerWhatsapp, 32)
+        && strLen(data.productName, 1, 140)
+        && optStr(data.categoryName, 80)
+        && optStr(data.materialName, 120)
+        && optStr(data.specification, 400)
+        && optStr(data.sizeLabel, 80)
+        && optStr(data.quantityLabel, 80)
+        && optStr(data.finishing, 120)
+        && isValidProductionStatus(data.status)
+        && data.priority in ['Rendah', 'Normal', 'Tinggi', 'Urgent']
+        && optStr(data.deadline, 64)
+        && optStr(data.designerUid, 128)
+        && optStr(data.designerName, 120)
+        && optStr(data.operatorUid, 128)
+        && optStr(data.operatorName, 120)
+        && optStr(data.machineId, 128)
+        && optStr(data.machineName, 120)
+        && optStr(data.rackLocation, 64)
+        && optStr(data.productionNotes, 1000)
+        && data.customerApproved is bool
+        && optStr(data.customerApprovedAt, 64)
+        && optStr(data.customerApprovedBy, 120)
+        && data.paymentStatus in ['Belum Bayar', 'DP / Sebagian', 'Lunas', 'Dibatalkan']
+        && data.paidPercent is number && data.paidPercent >= 0 && data.paidPercent <= 100
+        && optStr(data.latestDesignFileName, 200)
+        && optStr(data.latestDesignFileUrl, 2000)
+        && data.isDemoData is bool;
+    }
+
+    function isValidProductionHistory(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.jobId)
+        && strLen(data.spkNumber, 1, 40)
+        && strLen(data.fromStatus, 1, 48)
+        && isValidProductionStatus(data.toStatus)
+        && optStr(data.note, 500)
+        && strLen(data.changedByName, 1, 120)
+        && isValidRole(data.changedByRole)
+        && data.isDemoData is bool;
+    }
+
+    function isValidDesignFile(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.jobId)
+        && strLen(data.spkNumber, 1, 40)
+        && isValidId(data.orderId)
+        && strLen(data.fileName, 1, 200)
+        && strLen(data.fileUrl, 8, 2000)
+        && data.fileUrl.matches('^https://.*')
+        && optStr(data.storagePath, 400)
+        && optStr(data.mimeType, 120)
+        && isNonNegNum(data.fileSizeBytes)
+        && data.version is number && data.version >= 1
+        && data.sourceType in ['firebase_storage', 'external_link']
+        && strLen(data.uploadedByName, 1, 120)
+        && optStr(data.notes, 400)
+        && data.isApproved is bool
+        && data.isDemoData is bool;
+    }
+
+    function isValidMaterialPurchase(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.purchaseNumber, 1, 40)
+        && optStr(data.supplierId, 128)
+        && strLen(data.supplierName, 1, 140)
+        && strLen(data.purchaseDate, 1, 64)
+        && isNonNegNum(data.totalAmount)
+        && isNonNegNum(data.paidAmount)
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.paymentStatus in ['Lunas', 'Sebagian', 'Tempo']
+        && optStr(data.notes, 400)
+        && data.status in ['Selesai', 'Dibatalkan']
+        && data.isDemoData is bool;
+    }
+
+    function isValidMaterialPurchaseItem(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.purchaseId)
+        && isValidId(data.materialId)
+        && strLen(data.materialName, 1, 140)
+        && data.quantity is number && data.quantity > 0
+        && strLen(data.unit, 1, 32)
+        && isNonNegNum(data.unitPrice)
+        && isNonNegNum(data.subtotal)
+        && data.isDemoData is bool;
+    }
+
+    function isValidMaterialUsage(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.jobId)
+        && strLen(data.spkNumber, 1, 40)
+        && isValidId(data.materialId)
+        && strLen(data.materialName, 1, 140)
+        && data.quantityUsed is number && data.quantityUsed > 0
+        && strLen(data.unit, 1, 32)
+        && isNonNegNum(data.unitCost)
+        && isNonNegNum(data.totalCost)
+        && strLen(data.confirmedByName, 1, 120)
+        && optStr(data.notes, 400)
+        && strLen(data.usedAt, 1, 64)
+        && data.isDemoData is bool;
+    }
+
+    function isValidStockMovement(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && isValidId(data.materialId)
+        && strLen(data.materialCode, 1, 40)
+        && strLen(data.materialName, 1, 140)
+        && data.movementType in ['MASUK', 'KELUAR', 'PEMBELIAN', 'PEMAKAIAN_PRODUKSI', 'RETUR_PEMBELIAN', 'PENYESUAIAN', 'OPNAME']
+        && data.quantityDelta is number
+        && data.stockBefore is number
+        && data.stockAfter is number
+        && strLen(data.unit, 1, 32)
+        && isNonNegNum(data.unitCost)
+        && isNonNegNum(data.totalCost)
+        && data.referenceType in ['ORDER', 'SPK', 'PURCHASE', 'MANUAL', 'OPNAME', 'RETUR']
+        && optStr(data.referenceId, 128)
+        && strLen(data.referenceCode, 1, 64)
+        && optStr(data.notes, 400)
+        && strLen(data.actorName, 1, 120)
+        && data.isDemoData is bool;
+    }
+
+    function isValidStockOpname(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.opnameNumber, 1, 40)
+        && strLen(data.opnameDate, 1, 64)
+        && isValidId(data.materialId)
+        && strLen(data.materialName, 1, 140)
+        && data.systemQty is number
+        && data.physicalQty is number
+        && data.differenceQty is number
+        && strLen(data.unit, 1, 32)
+        && optStr(data.notes, 400)
+        && strLen(data.actorName, 1, 120)
+        && data.isDemoData is bool;
+    }
+
+    function isValidExpense(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.expenseNumber, 1, 40)
+        && strLen(data.expenseDate, 1, 64)
+        && strLen(data.category, 1, 80)
+        && strLen(data.description, 1, 300)
+        && data.amount is number && data.amount > 0
+        && isValidPaymentMethod(data.paymentMethod)
+        && optStr(data.vendorName, 140)
+        && optStr(data.referenceNote, 300)
+        && strLen(data.recordedByName, 1, 120)
+        && data.status in ['Tercatat', 'Dibatalkan']
+        && data.isDemoData is bool;
+    }
+
+    function isValidCashTransaction(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.referenceNumber, 1, 40)
+        && strLen(data.transactionDate, 1, 64)
+        && data.direction in ['MASUK', 'KELUAR']
+        && strLen(data.category, 1, 80)
+        && strLen(data.description, 1, 300)
+        && data.amount is number && data.amount > 0
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.sourceType in ['PAYMENT', 'EXPENSE', 'PURCHASE', 'ADJUSTMENT']
+        && strLen(data.sourceId, 1, 128)
+        && strLen(data.actorName, 1, 120)
+        && data.isDemoData is bool;
+    }
+
+    function isValidFinancialCategory(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.name, 1, 80)
+        && data.type in ['PEMASUKAN', 'PENGELUARAN']
+        && optStr(data.description, 240)
+        && data.status in ['Aktif', 'Nonaktif']
+        && data.isDemoData is bool;
+    }
+
+    function isValidNotification(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.title, 1, 120)
+        && strLen(data.message, 1, 300)
+        && data.type in ['info', 'success', 'warning', 'danger']
+        && data.targetRoute in ['dashboard', 'kasir', 'produksi', 'stok', 'keuangan', 'pelanggan', 'pengaturan']
+        && optStr(data.referenceId, 128)
+        && data.isRead is bool
+        && data.readByUids is list && data.readByUids.size() <= 100
+        && (data.readByUids.size() == 0 || data.readByUids[0] is string)
+        && data.isDemoData is bool;
+    }
+
+    function isValidAuditLog(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && strLen(data.action, 1, 80)
+        && data.module in ['dashboard', 'kasir', 'produksi', 'stok', 'keuangan', 'pelanggan', 'pengaturan', 'users', 'backup', 'audit']
+        && strLen(data.entityType, 1, 64)
+        && strLen(data.entityId, 1, 128)
+        && strLen(data.summary, 1, 500)
+        && strLen(data.actorUid, 1, 128)
+        && data.actorUid == request.auth.uid
+        && strLen(data.actorName, 1, 120)
+        && isValidRole(data.actorRole)
+        && optStr(data.beforeSummary, 400)
+        && optStr(data.afterSummary, 400)
+        && data.isDemoData is bool;
+    }
+
+    function isValidBackupLog(data) {
+      return isTenant(data)
+        && isValidId(data.id)
+        && data.backupType in ['EXPORT_JSON', 'RESTORE_JSON', 'SEED_DEMO', 'CLEAR_DEMO']
+        && strLen(data.fileName, 1, 160)
+        && isNonNegNum(data.recordCount)
+        && data.collectionsIncluded is list && data.collectionsIncluded.size() <= 50
+        && (data.collectionsIncluded.size() == 0 || data.collectionsIncluded[0] is string)
+        && strLen(data.actorName, 1, 120)
+        && optStr(data.notes, 400)
+        && data.status in ['Berhasil', 'Gagal']
+        && data.isDemoData is bool;
+    }
+
+    function isValidCounter(data) {
+      return isTenant(data)
+        && data.value is number && data.value >= 1
+        && data.isDemoData is bool;
+    }
+
+    function isValidIdempotencyKey(data) {
+      return isTenant(data)
+        && strLen(data.resourceType, 1, 32)
+        && strLen(data.resourceId, 1, 128)
+        && data.isDemoData is bool;
+    }
+
+    // ---------------------------------------------------------
+    // Collection Rules (All 32 collections explicitly matched)
+    // ---------------------------------------------------------
+    match /business_settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId) && settingId == 'main' && (isOwner() || isActiveStaff());
+      allow list: if isOwner() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(settingId) && settingId == 'main'
+        && isValidBusinessSettings(incoming())
+        && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','businessName','businessField','address','city','branchLabel','email','whatsapp','logoUrl','invoiceFooter','invoicePrefix','spkPrefix','defaultTaxRate','allowNegativeStock','receiptPrinterName','spkPrinterName','receiptPaperSize','spkPaperSize','receiptFormat','spkFormat','autoPrintReceipt','autoPrintSpk','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','businessName','businessField','address','city','branchLabel','email','whatsapp','logoUrl','invoiceFooter','invoicePrefix','spkPrefix','defaultTaxRate','allowNegativeStock','receiptPrinterName','spkPrinterName','receiptPaperSize','spkPaperSize','receiptFormat','spkFormat','autoPrintReceipt','autoPrintSpk','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isOwner();
+      allow update: if isSignedIn() && isValidId(settingId) && settingId == 'main'
+        && isValidBusinessSettings(incoming())
+        && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner', 'Admin'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['businessName','businessField','address','city','branchLabel','email','whatsapp','logoUrl','invoiceFooter','invoicePrefix','spkPrefix','defaultTaxRate','allowNegativeStock','receiptPrinterName','spkPrinterName','receiptPaperSize','spkPaperSize','receiptFormat','spkFormat','autoPrintReceipt','autoPrintSpk','updatedBy','updatedAt'])
+        && (incoming().allowNegativeStock == existing().allowNegativeStock || isOwner());
+      allow delete: if false;
+    }
+
+    match /users/{userId} {
+      // PII isolated: self, Owner, or Admin
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isOwner() || hasRole(['Admin']));
+      allow list: if hasRole(['Owner', 'Admin']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && hasValidBaseCreate(incoming())
+        && incoming().id == userId
+        && incoming().uid == userId
+        && incoming().keys().hasAll(['id','tenantId','uid','username','fullName','role','authEmail','authProvider','recoveryEmail','phone','isActive','mustChangePassword','createdByOwner','lastLoginAt','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','uid','username','fullName','role','authEmail','authProvider','recoveryEmail','phone','isActive','mustChangePassword','createdByOwner','lastLoginAt','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && (
+          isOwner()
+          || (
+            isBootstrappedOwner()
+            && userId == request.auth.uid
+            && incoming().role == 'Owner'
+            && incoming().authEmail == request.auth.token.email
+            && incoming().authProvider == 'google'
+            && incoming().isActive == true
+          )
+        );
+      allow update: if isSignedIn() && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && hasValidBaseUpdate(incoming(), existing())
+        && (
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['username','fullName','role','recoveryEmail','phone','isActive','mustChangePassword','lastLoginAt','updatedBy','updatedAt']))
+          || (
+            request.auth.uid == userId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword','lastLoginAt','updatedBy','updatedAt'])
+            && incoming().role == existing().role
+            && incoming().isActive == existing().isActive
+            && incoming().authEmail == existing().authEmail
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(userId) && canDeleteDemo(existing());
+    }
+
+    match /staff_directory/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(userId)
+        && isValidStaffDirectory(incoming())
+        && hasValidBaseCreate(incoming())
+        && incoming().id == userId
+        && incoming().keys().hasAll(['id','tenantId','uid','username','fullName','role','isActive','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','uid','username','fullName','role','isActive','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isOwner();
+      allow update: if isSignedIn() && isValidId(userId)
+        && isValidStaffDirectory(incoming())
+        && hasValidBaseUpdate(incoming(), existing())
+        && isOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username','fullName','role','isActive','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(userId) && canDeleteDemo(existing());
+    }
+
+    match /roles/{roleId} {
+      allow get: if isSignedIn() && isValidId(roleId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(roleId)
+        && isValidRoleDoc(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','name','description','isSystem','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','name','description','isSystem','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isOwner();
+      allow update: if isSignedIn() && isValidId(roleId)
+        && isValidRoleDoc(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && isOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['description','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(roleId) && canDeleteDemo(existing());
+    }
+
+    match /permissions/{roleId} {
+      allow get: if isSignedIn() && isValidId(roleId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(roleId)
+        && isValidPermissionDoc(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','role','matrix','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','role','matrix','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isOwner();
+      allow update: if isSignedIn() && isValidId(roleId)
+        && isValidPermissionDoc(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && isOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['matrix','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(roleId) && canDeleteDemo(existing());
+    }
+
+    match /customers/{customerId} {
+      allow get: if isSignedIn() && isValidId(customerId) && hasRole(['Owner','Admin','Kasir','Finance','Marketing','Desainer']);
+      allow list: if hasRole(['Owner','Admin','Kasir','Finance','Marketing','Desainer']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(customerId)
+        && isValidCustomer(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','code','name','company','contactPerson','whatsapp','address','category','isMember','specialDiscountPercent','notes','totalTransactions','orderCount','totalPaid','remainingDebt','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','code','name','company','contactPerson','whatsapp','address','category','isMember','specialDiscountPercent','notes','totalTransactions','orderCount','totalPaid','remainingDebt','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Marketing']);
+      allow update: if isSignedIn() && isValidId(customerId)
+        && isValidCustomer(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (
+          (hasRole(['Owner','Admin','Kasir','Marketing']) && incoming().diff(existing()).affectedKeys().hasOnly(['name','company','contactPerson','whatsapp','address','category','isMember','specialDiscountPercent','notes','status','updatedBy','updatedAt']))
+          || (hasRole(['Owner','Admin','Kasir','Finance','Marketing']) && incoming().diff(existing()).affectedKeys().hasOnly(['totalTransactions','orderCount','totalPaid','remainingDebt','updatedBy','updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(customerId) && (canDeleteDemo(existing()) || (isOwner() && existing().orderCount == 0));
+    }
+
+    match /product_categories/{categoryId} {
+      allow get: if isSignedIn() && isValidId(categoryId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(categoryId)
+        && isValidProductCategory(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','name','group','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','name','group','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin']);
+      allow update: if isSignedIn() && isValidId(categoryId)
+        && isValidProductCategory(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name','group','description','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(categoryId) && canDeleteDemo(existing());
+    }
+
+    match /products/{productId} {
+      allow get: if isSignedIn() && isValidId(productId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(productId)
+        && isValidProduct(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','code','name','categoryId','categoryName','group','defaultMaterialId','defaultMaterialName','pricingUnit','requiresDimensions','basePrice','resellerPrice','defaultFinishing','defaultFinishingCost','defaultDesignCost','defaultInstallCost','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','code','name','categoryId','categoryName','group','defaultMaterialId','defaultMaterialName','pricingUnit','requiresDimensions','basePrice','resellerPrice','defaultFinishing','defaultFinishingCost','defaultDesignCost','defaultInstallCost','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin']);
+      allow update: if isSignedIn() && isValidId(productId)
+        && isValidProduct(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code','name','categoryId','categoryName','group','defaultMaterialId','defaultMaterialName','pricingUnit','requiresDimensions','basePrice','resellerPrice','defaultFinishing','defaultFinishingCost','defaultDesignCost','defaultInstallCost','description','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(productId) && canDeleteDemo(existing());
+    }
+
+    match /material_categories/{categoryId} {
+      allow get: if isSignedIn() && isValidId(categoryId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(categoryId)
+        && isValidMaterialCategory(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','name','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','name','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang']);
+      allow update: if isSignedIn() && isValidId(categoryId)
+        && isValidMaterialCategory(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Gudang'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name','description','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(categoryId) && canDeleteDemo(existing());
+    }
+
+    match /suppliers/{supplierId} {
+      allow get: if isSignedIn() && isValidId(supplierId) && hasRole(['Owner','Admin','Gudang','Finance']);
+      allow list: if hasRole(['Owner','Admin','Gudang','Finance']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(supplierId)
+        && isValidSupplier(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','code','name','contactPerson','phone','address','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','code','name','contactPerson','phone','address','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang']);
+      allow update: if isSignedIn() && isValidId(supplierId)
+        && isValidSupplier(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Gudang'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name','contactPerson','phone','address','notes','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(supplierId) && canDeleteDemo(existing());
+    }
+
+    match /materials/{materialId} {
+      allow get: if isSignedIn() && isValidId(materialId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(materialId)
+        && isValidMaterial(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().stockQty >= 0
+        && incoming().keys().hasAll(['id','tenantId','code','barcode','name','category','brand','specification','unit','conversionUnit','conversionFactor','stockQty','minStock','purchasePrice','avgPrice','sellPrice','supplierId','supplierName','storageLocation','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','code','barcode','name','category','brand','specification','unit','conversionUnit','conversionFactor','stockQty','minStock','purchasePrice','avgPrice','sellPrice','supplierId','supplierName','storageLocation','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang']);
+      allow update: if isSignedIn() && isValidId(materialId)
+        && isValidMaterial(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (incoming().stockQty >= 0 || isOwner())
+        && (
+          (hasRole(['Owner','Admin','Gudang']) && incoming().diff(existing()).affectedKeys().hasOnly(['code','barcode','name','category','brand','specification','unit','conversionUnit','conversionFactor','stockQty','minStock','purchasePrice','avgPrice','sellPrice','supplierId','supplierName','storageLocation','status','updatedBy','updatedAt']))
+          || (hasRole(['Operator Produksi']) && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty','updatedBy','updatedAt']) && incoming().stockQty <= existing().stockQty)
+        );
+      allow delete: if isSignedIn() && isValidId(materialId) && canDeleteDemo(existing());
+    }
+
+    match /machines/{machineId} {
+      allow get: if isSignedIn() && isValidId(machineId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(machineId)
+        && isValidMachine(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','name','type','maxPrintSize','capacityPerHour','operatorUid','operatorName','status','operationalCostPerUnit','lastMaintenanceDate','maintenanceNotes','maintenanceHistory','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','name','type','maxPrintSize','capacityPerHour','operatorUid','operatorName','status','operationalCostPerUnit','lastMaintenanceDate','maintenanceNotes','maintenanceHistory','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin']);
+      allow update: if isSignedIn() && isValidId(machineId)
+        && isValidMachine(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (
+          (hasRole(['Owner','Admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['name','type','maxPrintSize','capacityPerHour','operatorUid','operatorName','status','operationalCostPerUnit','lastMaintenanceDate','maintenanceNotes','maintenanceHistory','updatedBy','updatedAt']))
+          || (hasRole(['Operator Produksi']) && incoming().diff(existing()).affectedKeys().hasOnly(['status','maintenanceNotes','updatedBy','updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(machineId) && (canDeleteDemo(existing()) || isOwner());
+    }
+
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(orderId)
+        && isValidOrder(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().id == orderId
+        && incoming().keys().hasAll(['id','tenantId','orderNumber','invoiceId','invoiceNumber','customerId','customerName','customerCompany','customerWhatsapp','orderedByName','orderNotes','subtotal','discountType','discountValue','discountAmount','includeTax','taxRate','taxAmount','grandTotal','paidAmount','remainingDebt','changeAmount','paymentStatus','itemCount','totalAreaM2','summaryText','sizeQtySummary','deadline','priority','status','cashierName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','orderNumber','invoiceId','invoiceNumber','customerId','customerName','customerCompany','customerWhatsapp','orderedByName','orderNotes','subtotal','discountType','discountValue','discountAmount','includeTax','taxRate','taxAmount','grandTotal','paidAmount','remainingDebt','changeAmount','paymentStatus','itemCount','totalAreaM2','summaryText','sizeQtySummary','deadline','priority','status','cashierName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Marketing']);
+      allow update: if isSignedIn() && isValidId(orderId)
+        && isValidOrder(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (existing().status != 'Dibatalkan' || isOwner())
+        && (
+          (hasRole(['Owner','Admin','Kasir','Finance']) && incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount','remainingDebt','paymentStatus','status','updatedBy','updatedAt']))
+          || (hasRole(['Owner','Admin','Kasir']) && incoming().diff(existing()).affectedKeys().hasOnly(['orderNotes','deadline','priority','status','updatedBy','updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(orderId) && canDeleteDemo(existing());
+    }
+
+    match /order_items/{itemId} {
+      allow get: if isSignedIn() && isValidId(itemId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(itemId)
+        && isValidOrderItem(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','orderId','invoiceId','productId','productName','categoryName','group','materialId','materialName','pricingUnit','dimensionUnit','length','width','quantity','areaPerUnitM2','totalAreaM2','finishing','unitPrice','materialPrice','finishingCost','finishingPerUnit','designCost','installCost','subtotal','notes','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','orderId','invoiceId','productId','productName','categoryName','group','materialId','materialName','pricingUnit','dimensionUnit','length','width','quantity','areaPerUnitM2','totalAreaM2','finishing','unitPrice','materialPrice','finishingCost','finishingPerUnit','designCost','installCost','subtotal','notes','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Marketing']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(itemId) && canDeleteDemo(existing());
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isSignedIn() && isValidId(invoiceId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(invoiceId)
+        && isValidInvoice(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','invoiceNumber','orderId','customerId','customerName','customerWhatsapp','issueDate','dueDate','subtotal','discountAmount','taxAmount','grandTotal','paidAmount','remainingDebt','paymentStatus','paymentStatusMode','status','notes','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','invoiceNumber','orderId','customerId','customerName','customerWhatsapp','issueDate','dueDate','subtotal','discountAmount','taxAmount','grandTotal','paidAmount','remainingDebt','paymentStatus','paymentStatusMode','status','notes','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Marketing']);
+      allow update: if isSignedIn() && isValidId(invoiceId)
+        && isValidInvoice(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (existing().status != 'Dibatalkan' || isOwner())
+        && hasRole(['Owner','Admin','Kasir','Finance'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount','remainingDebt','paymentStatus','status','notes','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(invoiceId) && canDeleteDemo(existing());
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && hasRole(['Owner','Admin','Kasir','Finance']);
+      allow list: if hasRole(['Owner','Admin','Kasir','Finance']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(paymentId)
+        && isValidPayment(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','paymentNumber','invoiceId','invoiceNumber','orderId','customerId','customerName','amountTendered','amountApplied','changeAmount','method','paymentType','paymentDate','referenceNote','receivedByName','idempotencyKey','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','paymentNumber','invoiceId','invoiceNumber','orderId','customerId','customerName','amountTendered','amountApplied','changeAmount','method','paymentType','paymentDate','referenceNote','receivedByName','idempotencyKey','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Finance']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(paymentId) && canDeleteDemo(existing());
+    }
+
+    match /production_jobs/{jobId} {
+      allow get: if isSignedIn() && isValidId(jobId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(jobId)
+        && isValidProductionJob(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','spkNumber','orderId','orderItemId','invoiceId','invoiceNumber','customerId','customerName','customerWhatsapp','productName','categoryName','materialName','specification','sizeLabel','quantityLabel','finishing','status','priority','deadline','designerUid','designerName','operatorUid','operatorName','machineId','machineName','rackLocation','productionNotes','customerApproved','customerApprovedAt','customerApprovedBy','paymentStatus','paidPercent','latestDesignFileName','latestDesignFileUrl','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','spkNumber','orderId','orderItemId','invoiceId','invoiceNumber','customerId','customerName','customerWhatsapp','productName','categoryName','materialName','specification','sizeLabel','quantityLabel','finishing','status','priority','deadline','designerUid','designerName','operatorUid','operatorName','machineId','machineName','rackLocation','productionNotes','customerApproved','customerApprovedAt','customerApprovedBy','paymentStatus','paidPercent','latestDesignFileName','latestDesignFileUrl','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Kasir','Marketing']);
+      allow update: if isSignedIn() && isValidId(jobId)
+        && isValidProductionJob(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && (!(existing().status in ['Selesai','Dibatalkan']) || hasRole(['Owner','Admin']))
+        && (
+          (hasRole(['Owner','Admin']) && incoming().diff(existing()).affectedKeys().hasOnly(['status','priority','deadline','designerUid','designerName','operatorUid','operatorName','machineId','machineName','rackLocation','productionNotes','customerApproved','customerApprovedAt','customerApprovedBy','paymentStatus','paidPercent','latestDesignFileName','latestDesignFileUrl','updatedBy','updatedAt']))
+          || (hasRole(['Desainer']) && incoming().diff(existing()).affectedKeys().hasOnly(['status','designerUid','designerName','productionNotes','latestDesignFileName','latestDesignFileUrl','updatedBy','updatedAt']))
+          || (hasRole(['Operator Produksi']) && incoming().diff(existing()).affectedKeys().hasOnly(['status','operatorUid','operatorName','machineId','machineName','rackLocation','productionNotes','updatedBy','updatedAt']))
+          || (hasRole(['Kasir','Finance']) && incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus','paidPercent','customerApproved','customerApprovedAt','customerApprovedBy','status','updatedBy','updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(jobId) && canDeleteDemo(existing());
+    }
+
+    match /production_status_history/{historyId} {
+      allow get: if isSignedIn() && isValidId(historyId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(historyId)
+        && isValidProductionHistory(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','jobId','spkNumber','fromStatus','toStatus','note','changedByName','changedByRole','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','jobId','spkNumber','fromStatus','toStatus','note','changedByName','changedByRole','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isActiveStaff();
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(historyId) && canDeleteDemo(existing());
+    }
+
+    match /design_files/{fileId} {
+      allow get: if isSignedIn() && isValidId(fileId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(fileId)
+        && isValidDesignFile(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','jobId','spkNumber','orderId','fileName','fileUrl','storagePath','mimeType','fileSizeBytes','version','sourceType','uploadedByName','notes','isApproved','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','jobId','spkNumber','orderId','fileName','fileUrl','storagePath','mimeType','fileSizeBytes','version','sourceType','uploadedByName','notes','isApproved','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Desainer','Kasir','Operator Produksi']);
+      allow update: if isSignedIn() && isValidId(fileId)
+        && isValidDesignFile(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Desainer','Kasir'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isApproved','notes','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(fileId) && (canDeleteDemo(existing()) || hasRole(['Owner','Admin']));
+    }
+
+    match /material_purchases/{purchaseId} {
+      allow get: if isSignedIn() && isValidId(purchaseId) && hasRole(['Owner','Admin','Gudang','Finance']);
+      allow list: if hasRole(['Owner','Admin','Gudang','Finance']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(purchaseId)
+        && isValidMaterialPurchase(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','purchaseNumber','supplierId','supplierName','purchaseDate','totalAmount','paidAmount','paymentMethod','paymentStatus','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','purchaseNumber','supplierId','supplierName','purchaseDate','totalAmount','paidAmount','paymentMethod','paymentStatus','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang','Finance']);
+      allow update: if isSignedIn() && isValidId(purchaseId)
+        && isValidMaterialPurchase(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Finance'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount','paymentStatus','notes','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(purchaseId) && canDeleteDemo(existing());
+    }
+
+    match /material_purchase_items/{itemId} {
+      allow get: if isSignedIn() && isValidId(itemId) && hasRole(['Owner','Admin','Gudang','Finance']);
+      allow list: if hasRole(['Owner','Admin','Gudang','Finance']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(itemId)
+        && isValidMaterialPurchaseItem(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','purchaseId','materialId','materialName','quantity','unit','unitPrice','subtotal','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','purchaseId','materialId','materialName','quantity','unit','unitPrice','subtotal','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang','Finance']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(itemId) && canDeleteDemo(existing());
+    }
+
+    match /material_usage/{usageId} {
+      allow get: if isSignedIn() && isValidId(usageId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(usageId)
+        && isValidMaterialUsage(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','jobId','spkNumber','materialId','materialName','quantityUsed','unit','unitCost','totalCost','confirmedByName','notes','usedAt','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','jobId','spkNumber','materialId','materialName','quantityUsed','unit','unitCost','totalCost','confirmedByName','notes','usedAt','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Operator Produksi','Gudang']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(usageId) && canDeleteDemo(existing());
+    }
+
+    match /stock_movements/{movementId} {
+      allow get: if isSignedIn() && isValidId(movementId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(movementId)
+        && isValidStockMovement(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','materialId','materialCode','materialName','movementType','quantityDelta','stockBefore','stockAfter','unit','unitCost','totalCost','referenceType','referenceId','referenceCode','notes','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','materialId','materialCode','materialName','movementType','quantityDelta','stockBefore','stockAfter','unit','unitCost','totalCost','referenceType','referenceId','referenceCode','notes','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang','Operator Produksi']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(movementId) && canDeleteDemo(existing());
+    }
+
+    match /stock_opname/{opnameId} {
+      allow get: if isSignedIn() && isValidId(opnameId) && hasRole(['Owner','Admin','Gudang']);
+      allow list: if hasRole(['Owner','Admin','Gudang']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(opnameId)
+        && isValidStockOpname(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','opnameNumber','opnameDate','materialId','materialName','systemQty','physicalQty','differenceQty','unit','notes','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','opnameNumber','opnameDate','materialId','materialName','systemQty','physicalQty','differenceQty','unit','notes','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Gudang']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(opnameId) && canDeleteDemo(existing());
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isSignedIn() && isValidId(expenseId) && hasRole(['Owner','Admin','Finance','Kasir']);
+      allow list: if hasRole(['Owner','Admin','Finance','Kasir']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(expenseId)
+        && isValidExpense(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','expenseNumber','expenseDate','category','description','amount','paymentMethod','vendorName','referenceNote','recordedByName','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','expenseNumber','expenseDate','category','description','amount','paymentMethod','vendorName','referenceNote','recordedByName','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Finance','Kasir']);
+      allow update: if isSignedIn() && isValidId(expenseId)
+        && isValidExpense(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Finance'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status','referenceNote','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(expenseId) && canDeleteDemo(existing());
+    }
+
+    match /cash_transactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && hasRole(['Owner','Admin','Finance','Kasir']);
+      allow list: if hasRole(['Owner','Admin','Finance','Kasir']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(txId)
+        && isValidCashTransaction(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','referenceNumber','transactionDate','direction','category','description','amount','paymentMethod','sourceType','sourceId','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','referenceNumber','transactionDate','direction','category','description','amount','paymentMethod','sourceType','sourceId','actorName','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Finance','Kasir','Gudang']);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(txId) && canDeleteDemo(existing());
+    }
+
+    match /financial_categories/{categoryId} {
+      allow get: if isSignedIn() && isValidId(categoryId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(categoryId)
+        && isValidFinancialCategory(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','name','type','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','name','type','description','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin','Finance']);
+      allow update: if isSignedIn() && isValidId(categoryId)
+        && isValidFinancialCategory(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && hasRole(['Owner','Admin','Finance'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name','description','status','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(categoryId) && canDeleteDemo(existing());
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(notificationId)
+        && isValidNotification(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','title','message','type','targetRoute','referenceId','isRead','readByUids','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','title','message','type','targetRoute','referenceId','isRead','readByUids','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isActiveStaff();
+      allow update: if isSignedIn() && isValidId(notificationId)
+        && isValidNotification(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && isActiveStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead','readByUids','updatedBy','updatedAt']);
+      allow delete: if isSignedIn() && isValidId(notificationId) && (canDeleteDemo(existing()) || isOwner());
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && hasRole(['Owner','Admin','Finance']);
+      allow list: if hasRole(['Owner','Admin','Finance']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(logId)
+        && isValidAuditLog(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','action','module','entityType','entityId','summary','actorUid','actorName','actorRole','beforeSummary','afterSummary','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','action','module','entityType','entityId','summary','actorUid','actorName','actorRole','beforeSummary','afterSummary','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isActiveStaff();
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(logId) && canDeleteDemo(existing());
+    }
+
+    match /backup_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && hasRole(['Owner','Admin']);
+      allow list: if hasRole(['Owner','Admin']) && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(logId)
+        && isValidBackupLog(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['id','tenantId','backupType','fileName','recordCount','collectionsIncluded','actorName','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['id','tenantId','backupType','fileName','recordCount','collectionsIncluded','actorName','notes','status','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && hasRole(['Owner','Admin']);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /counters/{counterId} {
+      allow get: if isSignedIn() && isValidId(counterId) && isActiveStaff();
+      allow list: if isOwner() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(counterId)
+        && isValidCounter(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['tenantId','value','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['tenantId','value','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isActiveStaff();
+      allow update: if isSignedIn() && isValidId(counterId)
+        && isValidCounter(incoming()) && hasValidBaseUpdate(incoming(), existing())
+        && isActiveStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['value','updatedBy','updatedAt'])
+        && incoming().value >= existing().value;
+      allow delete: if false;
+    }
+
+    match /idempotency_keys/{keyId} {
+      allow get: if isSignedIn() && isValidId(keyId) && isActiveStaff();
+      allow list: if isOwner() && resource.data.tenantId == 'sgk-main';
+      allow create: if isSignedIn() && isValidId(keyId)
+        && isValidIdempotencyKey(incoming()) && hasValidBaseCreate(incoming())
+        && incoming().keys().hasAll(['tenantId','resourceType','resourceId','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && incoming().keys().hasOnly(['tenantId','resourceType','resourceId','isDemoData','createdBy','updatedBy','createdAt','updatedAt'])
+        && isActiveStaff();
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(keyId) && canDeleteDemo(existing());
+    }
+  }
+}

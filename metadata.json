@@ -1,0 +1,6 @@
+{
+  "name": "Studio Garasi Kosong — Printing Management System",
+  "description": "Sistem manajemen percetakan, digital printing, desain grafis, dan advertising terintegrasi untuk Studio Garasi Kosong Palembang.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

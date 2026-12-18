@@ -1,0 +1,58 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedOwner() {
+      return isSignedIn()
+        && request.auth.token.email == 'garasikosong2205@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidDesignSize() {
+      return request.resource.size > 0 && request.resource.size <= 25 * 1024 * 1024;
+    }
+
+    function isValidLogoSize() {
+      return request.resource.size > 0 && request.resource.size <= 2 * 1024 * 1024;
+    }
+
+    function isValidDesignType() {
+      return request.resource.contentType.matches('image/(png|jpeg|webp|svg\\+xml)')
+        || request.resource.contentType == 'application/pdf'
+        || request.resource.contentType == 'application/postscript'
+        || request.resource.contentType == 'application/zip'
+        || request.resource.contentType == 'application/x-zip-compressed'
+        || request.resource.contentType == 'application/octet-stream';
+    }
+
+    function isValidLogoType() {
+      return request.resource.contentType.matches('image/(png|jpeg|webp|svg\\+xml)');
+    }
+
+    // Design files scoped under tenant and SPK job ID
+    match /sgk-main/design_files/{jobId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn()
+        && jobId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && fileName.size() <= 180
+        && isValidDesignSize()
+        && isValidDesignType();
+    }
+
+    // Business logo
+    match /sgk-main/branding/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isBootstrappedOwner()
+        && fileName.size() <= 120
+        && isValidLogoSize()
+        && isValidLogoType();
+    }
+  }
+}
